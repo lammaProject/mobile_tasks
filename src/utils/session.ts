@@ -1,4 +1,4 @@
-import type {
+﻿import type {
   ActivityDefinition,
   ActivityId,
   ActivityPhase,
@@ -7,9 +7,14 @@ import type {
   DailyProgress,
   DaySessions,
   HistoryEntry,
+  PurchaseRecord,
+  RewardOverview,
   SessionRecord,
   StatsOverview,
+  StoreItem,
+  StoreItemId,
 } from '../types';
+import { MISSED_AFTER_START_MINUTES } from '../constants/rules';
 import {
   formatDuration,
   formatShortDateFromKey,
@@ -40,6 +45,46 @@ function cloneDaySessions(daySessions: DaySessions): DaySessions {
   };
 }
 
+function arraysEqual(left: readonly ActivityId[], right: readonly ActivityId[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+export function getDefaultActivityOrder(
+  definitions: readonly ActivityDefinition[],
+): ActivityId[] {
+  return definitions.map((definition) => definition.id);
+}
+
+export function normalizeActivityOrder(
+  order: readonly ActivityId[] | undefined,
+  definitions: readonly ActivityDefinition[],
+): ActivityId[] {
+  const fallbackOrder = getDefaultActivityOrder(definitions);
+
+  if (!order || order.length === 0) {
+    return fallbackOrder;
+  }
+
+  const allowedIds = new Set<ActivityId>(fallbackOrder);
+  const seenIds = new Set<ActivityId>();
+  const normalizedOrder: ActivityId[] = [];
+
+  for (const activityId of order) {
+    if (allowedIds.has(activityId) && !seenIds.has(activityId)) {
+      normalizedOrder.push(activityId);
+      seenIds.add(activityId);
+    }
+  }
+
+  for (const activityId of fallbackOrder) {
+    if (!seenIds.has(activityId)) {
+      normalizedOrder.push(activityId);
+    }
+  }
+
+  return normalizedOrder;
+}
+
 export function createInitialAppState(
   definitions: readonly ActivityDefinition[],
   now: Date,
@@ -56,10 +101,12 @@ export function createInitialAppState(
   }
 
   return {
+    activityOrder: getDefaultActivityOrder(definitions),
     settings,
     sessionsByDate: {
       [getDateKey(now)]: todaySessions,
     },
+    purchases: [],
   };
 }
 
@@ -70,6 +117,7 @@ export function ensureCurrentDay(
 ): AppState {
   const dateKey = getDateKey(now);
   let didChange = false;
+  const normalizedOrder = normalizeActivityOrder(state.activityOrder, definitions);
   const nextSettings = { ...state.settings };
   const currentDaySource = state.sessionsByDate[dateKey];
   const nextDaySessions = currentDaySource ? cloneDaySessions(currentDaySource) : ({} as DaySessions);
@@ -93,12 +141,18 @@ export function ensureCurrentDay(
     didChange = true;
   }
 
+  if (!arraysEqual(normalizedOrder, state.activityOrder ?? [])) {
+    didChange = true;
+  }
+
   if (!didChange) {
     return state;
   }
 
   return {
+    activityOrder: normalizedOrder,
     settings: nextSettings,
+    purchases: state.purchases ?? [],
     sessionsByDate: {
       ...state.sessionsByDate,
       [dateKey]: nextDaySessions,
@@ -129,8 +183,8 @@ export function derivePhase(
     return 'upcoming';
   }
 
-  if (currentMinutes >= settings.endMinutes) {
-    return 'overdueStart';
+  if (currentMinutes >= settings.startMinutes + MISSED_AFTER_START_MINUTES) {
+    return 'missed';
   }
 
   return 'readyToStart';
@@ -200,20 +254,6 @@ export function finishSession(state: AppState, activityId: ActivityId, now: Date
   });
 }
 
-export function skipSession(state: AppState, activityId: ActivityId, now: Date): AppState {
-  return updateTodaySession(state, activityId, now, (session) => {
-    if (session.status === 'completed' || session.status === 'skipped') {
-      return session;
-    }
-
-    return {
-      ...session,
-      status: 'skipped',
-      updatedAt: now.toISOString(),
-    };
-  });
-}
-
 export function applyPrimaryAction(
   state: AppState,
   definitions: readonly ActivityDefinition[],
@@ -232,10 +272,6 @@ export function applyPrimaryAction(
 
   if (phase === 'readyToFinish') {
     return finishSession(safeState, activityId, now);
-  }
-
-  if (phase === 'overdueStart') {
-    return skipSession(safeState, activityId, now);
   }
 
   return safeState;
@@ -263,6 +299,23 @@ export function updateActivitySchedule(
   };
 }
 
+export function updateActivityOrder(
+  state: AppState,
+  definitions: readonly ActivityDefinition[],
+  order: readonly ActivityId[],
+): AppState {
+  const normalizedOrder = normalizeActivityOrder(order, definitions);
+
+  if (arraysEqual(normalizedOrder, state.activityOrder)) {
+    return state;
+  }
+
+  return {
+    ...state,
+    activityOrder: normalizedOrder,
+  };
+}
+
 export function buildDailyProgress(
   state: AppState,
   definitions: readonly ActivityDefinition[],
@@ -279,7 +332,7 @@ export function buildDailyProgress(
     const phase = derivePhase(sessions[definition.id], state.settings[definition.id], now);
     phases[definition.id] = phase;
 
-    if (phase === 'completed' || phase === 'skipped') {
+    if (phase === 'completed' || phase === 'skipped' || phase === 'missed') {
       completedCount += phase === 'completed' ? 1 : 0;
       continue;
     }
@@ -296,22 +349,6 @@ export function buildDailyProgress(
     openCount,
     phases,
   };
-}
-
-function isPastDate(dateKey: string, todayKey: string): boolean {
-  return dateKey < todayKey;
-}
-
-function getEffectiveSkippedCount(session: SessionRecord, dateKey: string, todayKey: string): number {
-  if (session.status === 'skipped') {
-    return 1;
-  }
-
-  if (session.status === 'completed') {
-    return 0;
-  }
-
-  return isPastDate(dateKey, todayKey) ? 1 : 0;
 }
 
 function getCompletedDurationMinutes(
@@ -335,14 +372,12 @@ function getCompletedDurationMinutes(
 export function buildStatsOverview(
   state: AppState,
   definitions: readonly ActivityDefinition[],
-  now: Date,
+  _now: Date,
 ): StatsOverview {
-  const todayKey = getDateKey(now);
   let completedCount = 0;
-  let skippedCount = 0;
   let totalMinutes = 0;
 
-  for (const [dateKey, daySessions] of Object.entries(state.sessionsByDate)) {
+  for (const [, daySessions] of Object.entries(state.sessionsByDate)) {
     for (const definition of definitions) {
       const session = daySessions[definition.id];
       const settings = state.settings[definition.id];
@@ -351,14 +386,11 @@ export function buildStatsOverview(
         completedCount += 1;
         totalMinutes += getCompletedDurationMinutes(session, settings);
       }
-
-      skippedCount += getEffectiveSkippedCount(session, dateKey, todayKey);
     }
   }
 
   return {
     completedCount,
-    skippedCount,
     totalMinutes,
     totalDurationLabel: formatDuration(totalMinutes),
   };
@@ -367,26 +399,21 @@ export function buildStatsOverview(
 export function buildRecentHistory(
   state: AppState,
   definitions: readonly ActivityDefinition[],
-  now: Date,
+  _now: Date,
   limit: number,
 ): HistoryEntry[] {
-  const todayKey = getDateKey(now);
-
   return Object.keys(state.sessionsByDate)
     .sort((left, right) => right.localeCompare(left))
     .slice(0, limit)
     .map((dateKey) => {
       const daySessions = state.sessionsByDate[dateKey];
       let completed = 0;
-      let skipped = 0;
 
       for (const definition of definitions) {
         const session = daySessions[definition.id];
 
         if (session.status === 'completed') {
           completed += 1;
-        } else if (getEffectiveSkippedCount(session, dateKey, todayKey) > 0) {
-          skipped += 1;
         }
       }
 
@@ -394,8 +421,116 @@ export function buildRecentHistory(
         dateKey,
         label: formatShortDateFromKey(dateKey),
         completed,
-        skipped,
         total: definitions.length,
       };
     });
+}
+
+export function buildRewardOverview(
+  state: AppState,
+  definitions: readonly ActivityDefinition[],
+  now: Date,
+): RewardOverview {
+  const streaks = {} as RewardOverview['streaks'];
+  let totalPoints = 0;
+  let spentPoints = 0;
+  let bestDayCount = 0;
+  const knownDates = new Set(Object.keys(state.sessionsByDate));
+
+  for (const purchase of state.purchases ?? []) {
+    spentPoints += purchase.price;
+  }
+
+  for (const [, daySessions] of Object.entries(state.sessionsByDate)) {
+    let completedThatDay = 0;
+
+    for (const definition of definitions) {
+      const session = daySessions[definition.id];
+      if (session.status === 'completed') {
+        totalPoints += definition.rewardPoints;
+        completedThatDay += 1;
+      }
+    }
+
+    if (completedThatDay > bestDayCount) {
+      bestDayCount = completedThatDay;
+    }
+  }
+
+  for (const definition of definitions) {
+    let streak = 0;
+    const cursor = new Date(now);
+
+    while (true) {
+      const dateKey = getDateKey(cursor);
+      if (!knownDates.has(dateKey)) {
+        break;
+      }
+
+      const daySessions = state.sessionsByDate[dateKey];
+      if (daySessions[definition.id]?.status !== 'completed') {
+        break;
+      }
+
+      streak += 1;
+      cursor.setDate(cursor.getDate() - 1);
+    }
+
+    streaks[definition.id] = streak;
+  }
+
+  return {
+    totalPoints,
+    spentPoints,
+    availablePoints: Math.max(totalPoints - spentPoints, 0),
+    bestDayCount,
+    streaks,
+  };
+}
+
+export function redeemStoreItem(
+  state: AppState,
+  item: StoreItem,
+  now: Date,
+  rewardOverview: RewardOverview,
+): AppState {
+  if (rewardOverview.availablePoints < item.price) {
+    return state;
+  }
+
+  const purchase: PurchaseRecord = {
+    id: `${item.id}-${now.getTime()}`,
+    storeItemId: item.id,
+    title: item.title,
+    price: item.price,
+    purchasedAt: now.toISOString(),
+  };
+
+  return {
+    ...state,
+    purchases: [purchase, ...(state.purchases ?? [])],
+  };
+}
+
+export function buildPurchaseSummary(
+  purchases: PurchaseRecord[],
+  items: readonly StoreItem[],
+): Record<StoreItemId, number> {
+  const summary = {
+    snack: 0,
+    wb: 0,
+    gift: 0,
+  } satisfies Record<StoreItemId, number>;
+
+  for (const purchase of purchases) {
+    summary[purchase.storeItemId] += 1;
+  }
+
+  for (const item of items) {
+    if (summary[item.id] === undefined) {
+      summary[item.id] = 0;
+    }
+  }
+
+  return summary;
 }

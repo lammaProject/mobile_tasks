@@ -72,3 +72,17 @@ export function formatShortDateFromKey(dateKey: string): string {
     month: 'short',
   }).format(date);
 }
+
+export function addDays(date: Date, days: number): Date {
+  const nextDate = new Date(date);
+  nextDate.setDate(nextDate.getDate() + days);
+  return nextDate;
+}
+
+export function dateAtMinutes(date: Date, totalMinutes: number): Date {
+  const nextDate = new Date(date);
+  const hours = Math.floor(totalMinutes / MINUTES_IN_HOUR);
+  const minutes = totalMinutes % MINUTES_IN_HOUR;
+  nextDate.setHours(hours, minutes, 0, 0);
+  return nextDate;
+}

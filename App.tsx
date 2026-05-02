@@ -1,8 +1,10 @@
 import { StatusBar } from 'expo-status-bar';
 import * as Notifications from 'expo-notifications';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  LayoutChangeEvent,
+  PanResponder,
   Pressable,
   SafeAreaView,
   ScrollView,
@@ -12,8 +14,10 @@ import {
 } from 'react-native';
 
 import { ActivityCard } from './src/components/ActivityCard';
+import { StoreItemCard } from './src/components/StoreItemCard';
 import { TimeEditorModal } from './src/components/TimeEditorModal';
 import { ACTIVITY_DEFINITIONS } from './src/constants/activities';
+import { STORE_ITEMS } from './src/constants/storeItems';
 import {
   getNotificationActionPayload,
   prepareNotificationsAsync,
@@ -24,22 +28,62 @@ import type { ActivityId, AppState } from './src/types';
 import {
   applyPrimaryAction,
   buildDailyProgress,
+  buildPurchaseSummary,
   buildRecentHistory,
+  buildRewardOverview,
   buildStatsOverview,
   createInitialAppState,
   ensureCurrentDay,
   finishSession,
+  normalizeActivityOrder,
+  redeemStoreItem,
   startSession,
+  updateActivityOrder,
   updateActivitySchedule,
 } from './src/utils/session';
 import { formatFullDate, getDateKey } from './src/utils/time';
+
+type AppTab = 'day' | 'store';
+
+interface TileLayout {
+  y: number;
+  height: number;
+}
+
+interface DragState {
+  activityId: ActivityId;
+  order: ActivityId[];
+  originY: number;
+  offsetY: number;
+  height: number;
+}
+
+function areOrdersEqual(left: readonly ActivityId[], right: readonly ActivityId[]): boolean {
+  return left.length === right.length && left.every((activityId, index) => activityId === right[index]);
+}
+
+function moveActivityId(
+  order: readonly ActivityId[],
+  activityId: ActivityId,
+  targetIndex: number,
+): ActivityId[] {
+  const nextOrder = order.filter((currentActivityId) => currentActivityId !== activityId);
+  const clampedIndex = Math.max(0, Math.min(targetIndex, nextOrder.length));
+  nextOrder.splice(clampedIndex, 0, activityId);
+  return nextOrder;
+}
 
 export default function App() {
   const [appState, setAppState] = useState<AppState | null>(null);
   const [now, setNow] = useState(() => new Date());
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
   const [selectedActivityId, setSelectedActivityId] = useState<ActivityId | null>(null);
+  const [activeTab, setActiveTab] = useState<AppTab>('day');
   const [isBooting, setIsBooting] = useState(true);
+  const [tileLayouts, setTileLayouts] = useState<Partial<Record<ActivityId, TileLayout>>>({});
+  const [dragState, setDragState] = useState<DragState | null>(null);
+  const dragStateRef = useRef<DragState | null>(null);
+  const todayKey = getDateKey(now);
 
   useEffect(() => {
     let isMounted = true;
@@ -139,27 +183,164 @@ export default function App() {
       return;
     }
 
-    void syncScheduledNotifications(ACTIVITY_DEFINITIONS, appState.settings);
-  }, [appState?.settings, notificationsEnabled]);
+    void syncScheduledNotifications(ACTIVITY_DEFINITIONS, appState, now);
+  }, [appState, notificationsEnabled, todayKey]);
 
-  const todayKey = getDateKey(now);
   const todaySessions = appState?.sessionsByDate[todayKey];
   const progress = appState ? buildDailyProgress(appState, ACTIVITY_DEFINITIONS, now) : null;
   const stats = appState ? buildStatsOverview(appState, ACTIVITY_DEFINITIONS, now) : null;
+  const rewards = appState ? buildRewardOverview(appState, ACTIVITY_DEFINITIONS, now) : null;
   const recentHistory = appState ? buildRecentHistory(appState, ACTIVITY_DEFINITIONS, now, 6) : [];
+  const purchaseSummary = appState
+    ? buildPurchaseSummary(appState.purchases ?? [], STORE_ITEMS)
+    : null;
   const selectedDefinition = useMemo(
     () => ACTIVITY_DEFINITIONS.find((definition) => definition.id === selectedActivityId) ?? null,
     [selectedActivityId],
   );
   const selectedSettings =
     selectedActivityId && appState ? appState.settings[selectedActivityId] : null;
+  const activityOrder = useMemo(
+    () => normalizeActivityOrder(appState?.activityOrder, ACTIVITY_DEFINITIONS),
+    [appState?.activityOrder],
+  );
+  const visualOrder = dragState?.order ?? activityOrder;
+  const orderedDefinitions = useMemo(
+    () =>
+      visualOrder
+        .map(
+          (activityId) =>
+            ACTIVITY_DEFINITIONS.find((definition) => definition.id === activityId) ?? null,
+        )
+        .filter((definition): definition is (typeof ACTIVITY_DEFINITIONS)[number] => definition !== null),
+    [visualOrder],
+  );
+  const draggedDefinition = dragState
+    ? ACTIVITY_DEFINITIONS.find((definition) => definition.id === dragState.activityId) ?? null
+    : null;
+  const draggedSettings = dragState && appState ? appState.settings[dragState.activityId] : null;
+  const draggedSession = dragState && todaySessions ? todaySessions[dragState.activityId] : null;
+  const draggedPhase = dragState && progress ? progress.phases[dragState.activityId] : null;
+
+  useEffect(() => {
+    dragStateRef.current = dragState;
+  }, [dragState]);
+
+  function handleTileLayout(activityId: ActivityId, event: LayoutChangeEvent) {
+    const { y, height } = event.nativeEvent.layout;
+
+    setTileLayouts((currentLayouts) => {
+      const currentLayout = currentLayouts[activityId];
+      if (currentLayout && currentLayout.y === y && currentLayout.height === height) {
+        return currentLayouts;
+      }
+
+      return {
+        ...currentLayouts,
+        [activityId]: { y, height },
+      };
+    });
+  }
+
+  function buildNextDragOrder(
+    order: readonly ActivityId[],
+    activityId: ActivityId,
+    dragCenterY: number,
+  ): ActivityId[] {
+    const otherIds = order.filter((currentActivityId) => currentActivityId !== activityId);
+    const targetIndex = otherIds.findIndex((candidateId) => {
+      const layout = tileLayouts[candidateId];
+      return layout ? dragCenterY < layout.y + layout.height / 2 : false;
+    });
+
+    return moveActivityId(order, activityId, targetIndex === -1 ? otherIds.length : targetIndex);
+  }
+
+  function finishDragging() {
+    const currentDragState = dragStateRef.current;
+    if (!currentDragState) {
+      return;
+    }
+
+    setAppState((currentState) => {
+      if (!currentState) {
+        return currentState;
+      }
+
+      return updateActivityOrder(currentState, ACTIVITY_DEFINITIONS, currentDragState.order);
+    });
+    dragStateRef.current = null;
+    setDragState(null);
+  }
+
+  function createDragHandlers(activityId: ActivityId) {
+    return PanResponder.create({
+      onStartShouldSetPanResponder: () => Boolean(tileLayouts[activityId] && !dragStateRef.current),
+      onMoveShouldSetPanResponder: () => false,
+      onPanResponderGrant: () => {
+        const layout = tileLayouts[activityId];
+        if (!layout) {
+          return;
+        }
+
+        const nextDragState: DragState = {
+          activityId,
+          order: activityOrder,
+          originY: layout.y,
+          offsetY: 0,
+          height: layout.height,
+        };
+
+        dragStateRef.current = nextDragState;
+        setDragState(nextDragState);
+      },
+      onPanResponderMove: (_event, gestureState) => {
+        setDragState((currentDragState) => {
+          const activeDragState =
+            currentDragState && currentDragState.activityId === activityId
+              ? currentDragState
+              : dragStateRef.current?.activityId === activityId
+                ? dragStateRef.current
+                : null;
+
+          if (!activeDragState) {
+            return currentDragState;
+          }
+
+          const nextOffsetY = gestureState.dy;
+          const dragCenterY =
+            activeDragState.originY + nextOffsetY + activeDragState.height / 2;
+          const nextOrder = buildNextDragOrder(activeDragState.order, activityId, dragCenterY);
+
+          if (
+            activeDragState.offsetY === nextOffsetY &&
+            areOrdersEqual(activeDragState.order, nextOrder)
+          ) {
+            return activeDragState;
+          }
+
+          const nextDragState = {
+            ...activeDragState,
+            offsetY: nextOffsetY,
+            order: nextOrder,
+          };
+
+          dragStateRef.current = nextDragState;
+          return nextDragState;
+        });
+      },
+      onPanResponderRelease: finishDragging,
+      onPanResponderTerminate: finishDragging,
+      onPanResponderTerminationRequest: () => false,
+    }).panHandlers;
+  }
 
   async function handleEnableNotifications() {
     const granted = await prepareNotificationsAsync();
     setNotificationsEnabled(granted);
 
     if (granted && appState) {
-      await syncScheduledNotifications(ACTIVITY_DEFINITIONS, appState.settings);
+      await syncScheduledNotifications(ACTIVITY_DEFINITIONS, appState, new Date());
     }
   }
 
@@ -186,13 +367,38 @@ export default function App() {
     setSelectedActivityId(null);
   }
 
-  if (isBooting || !appState || !todaySessions || !progress || !stats) {
+  function handleRedeem(storeItemId: (typeof STORE_ITEMS)[number]['id']) {
+    const redeemTime = new Date();
+    setNow(redeemTime);
+    setAppState((currentState) => {
+      if (!currentState || !rewards) {
+        return currentState;
+      }
+
+      const item = STORE_ITEMS.find((candidate) => candidate.id === storeItemId);
+      if (!item) {
+        return currentState;
+      }
+
+      return redeemStoreItem(currentState, item, redeemTime, rewards);
+    });
+  }
+
+  if (
+    isBooting ||
+    !appState ||
+    !todaySessions ||
+    !progress ||
+    !stats ||
+    !rewards ||
+    !purchaseSummary
+  ) {
     return (
       <SafeAreaView style={styles.loadingScreen}>
         <StatusBar style="light" />
-        <ActivityIndicator size="large" color="#F8B259" />
+        <ActivityIndicator size="large" color="#F26E6E" />
         <Text style={styles.loadingTitle}>Поднимаем ритм дня</Text>
-        <Text style={styles.loadingText}>Готовим плитки, расписание и локальную статистику.</Text>
+        <Text style={styles.loadingText}>Загружаем плитки, награды и локальный магазин.</Text>
       </SafeAreaView>
     );
   }
@@ -200,15 +406,19 @@ export default function App() {
   return (
     <SafeAreaView style={styles.screen}>
       <StatusBar style="light" />
-      <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
+      <ScrollView
+        contentContainerStyle={styles.content}
+        scrollEnabled={!dragState}
+        showsVerticalScrollIndicator={false}
+      >
         <View style={styles.heroCard}>
           <View style={styles.heroGlowPrimary} />
           <View style={styles.heroGlowSecondary} />
-          <Text style={styles.heroEyebrow}>Локальный трекер без сервера</Text>
+          <Text style={styles.heroEyebrow}>Локально на устройстве</Text>
           <Text style={styles.heroTitle}>Пульс дня</Text>
           <Text style={styles.heroSubtitle}>
-            Плитки загораются утром, а затем проводят тебя через старт, выполнение и фиксацию
-            каждой активности.
+            Теперь очки ритма можно не только копить, но и тратить. Выбирай награды в магазине и
+            превращай завершённые плитки в что-то приятное.
           </Text>
 
           <View style={styles.heroMetaRow}>
@@ -217,20 +427,39 @@ export default function App() {
               <Text style={styles.metaPillValue}>{formatFullDate(now)}</Text>
             </View>
             <View style={styles.metaPill}>
-              <Text style={styles.metaPillLabel}>Закрыто</Text>
-              <Text style={styles.metaPillValue}>
-                {progress.completedCount}/{ACTIVITY_DEFINITIONS.length}
-              </Text>
+              <Text style={styles.metaPillLabel}>Доступно</Text>
+              <Text style={styles.metaPillValue}>{rewards.availablePoints} очков</Text>
             </View>
           </View>
         </View>
 
-        {!notificationsEnabled ? (
+        <View style={styles.tabRow}>
+          <Pressable
+            onPress={() => setActiveTab('day')}
+            style={[styles.tabButton, activeTab === 'day' && styles.tabButtonActive]}
+          >
+            <Text style={[styles.tabButtonText, activeTab === 'day' && styles.tabButtonTextActive]}>
+              День
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => setActiveTab('store')}
+            style={[styles.tabButton, activeTab === 'store' && styles.tabButtonActive]}
+          >
+            <Text
+              style={[styles.tabButtonText, activeTab === 'store' && styles.tabButtonTextActive]}
+            >
+              Магазин
+            </Text>
+          </Pressable>
+        </View>
+
+        {!notificationsEnabled && activeTab === 'day' ? (
           <View style={styles.noticeCard}>
             <Text style={styles.noticeTitle}>Напоминания пока выключены</Text>
             <Text style={styles.noticeText}>
-              Без доступа к уведомлениям плитки и статистика работают, но системные напоминания о
-              старте и финише не придут.
+              Без доступа к уведомлениям приложение работает, но не сможет напоминать о старте,
+              завершении и провале по таймеру.
             </Text>
             <Pressable onPress={handleEnableNotifications} style={styles.noticeButton}>
               <Text style={styles.noticeButtonText}>Включить уведомления</Text>
@@ -238,68 +467,200 @@ export default function App() {
           </View>
         ) : null}
 
-        <View style={styles.sectionHeader}>
-          <Text style={styles.sectionTitle}>Плитки дня</Text>
-          <Text style={styles.sectionCaption}>У каждой активности своё окно и свой статус.</Text>
-        </View>
+        {activeTab === 'day' ? (
+          <>
+            <View style={styles.sectionHeader}>
+              <Text style={styles.sectionTitle}>Плитки дня</Text>
+              <Text style={styles.sectionCaption}>
+                Для каждой активности свой интервал и своя награда в очках.
+              </Text>
+            </View>
 
-        <View style={styles.tilesGrid}>
-          {ACTIVITY_DEFINITIONS.map((definition) => (
-            <ActivityCard
-              key={definition.id}
-              definition={definition}
-              now={now}
-              phase={progress.phases[definition.id]}
-              session={todaySessions[definition.id]}
-              settings={appState.settings[definition.id]}
-              onEdit={() => setSelectedActivityId(definition.id)}
-              onPrimaryAction={() => handlePrimaryAction(definition.id)}
-            />
-          ))}
-        </View>
+            <View style={styles.tilesGrid}>
+              {orderedDefinitions.map((definition) => {
+                const isDragged = dragState?.activityId === definition.id;
 
-        <View style={styles.sectionHeader}>
-          <Text style={styles.sectionTitle}>Статистика</Text>
-          <Text style={styles.sectionCaption}>Все хранится только на устройстве.</Text>
-        </View>
+                if (isDragged && dragState) {
+                  return (
+                    <View
+                      key={definition.id}
+                      style={[styles.tilePlaceholder, { height: dragState.height }]}
+                    />
+                  );
+                }
 
-        <View style={styles.statsRow}>
-          <View style={styles.statCard}>
-            <Text style={styles.statLabel}>Выполнено</Text>
-            <Text style={styles.statValue}>{stats.completedCount}</Text>
-            <Text style={styles.statHint}>запусков с момента первого дня</Text>
-          </View>
-          <View style={styles.statCard}>
-            <Text style={styles.statLabel}>Пропущено</Text>
-            <Text style={styles.statValue}>{stats.skippedCount}</Text>
-            <Text style={styles.statHint}>окна, которые ушли в архив</Text>
-          </View>
-        </View>
+                return (
+                  <View
+                    key={definition.id}
+                    onLayout={(event) => handleTileLayout(definition.id, event)}
+                  >
+                    <ActivityCard
+                      definition={definition}
+                      dragHandleProps={createDragHandlers(definition.id)}
+                      now={now}
+                      onEditTime={() => setSelectedActivityId(definition.id)}
+                      onPrimaryAction={() => handlePrimaryAction(definition.id)}
+                      phase={progress.phases[definition.id]}
+                      session={todaySessions[definition.id]}
+                      settings={appState.settings[definition.id]}
+                    />
+                  </View>
+                );
+              })}
 
-        <View style={styles.statCardLarge}>
-          <Text style={styles.statLabel}>Суммарное время</Text>
-          <Text style={styles.statValue}>{stats.totalDurationLabel}</Text>
-          <Text style={styles.statHint}>считается по завершённым сессиям</Text>
-        </View>
+              {draggedDefinition && draggedSettings && draggedSession && draggedPhase && dragState ? (
+                <View
+                  pointerEvents="none"
+                  style={[styles.dragOverlay, { top: dragState.originY + dragState.offsetY }]}
+                >
+                  <ActivityCard
+                    definition={draggedDefinition}
+                    isDragging
+                    now={now}
+                    onEditTime={() => undefined}
+                    onPrimaryAction={() => undefined}
+                    phase={draggedPhase}
+                    session={draggedSession}
+                    settings={draggedSettings}
+                  />
+                </View>
+              ) : null}
+            </View>
 
-        <View style={styles.historyCard}>
-          <Text style={styles.historyTitle}>Последние дни</Text>
-          {recentHistory.map((entry) => (
-            <View key={entry.dateKey} style={styles.historyRow}>
-              <View>
-                <Text style={styles.historyDate}>{entry.label}</Text>
-                <Text style={styles.historySubtext}>
-                  {entry.completed} из {entry.total} закрыто
-                </Text>
+            <View style={styles.sectionHeader}>
+              <Text style={styles.sectionTitle}>Ритм</Text>
+              <Text style={styles.sectionCaption}>
+                Очки начисляются только за завершённые плитки и уменьшаются после покупок.
+              </Text>
+            </View>
+
+            <View style={styles.statsRow}>
+              <View style={styles.statCard}>
+                <Text style={styles.statLabel}>Заработано</Text>
+                <Text style={styles.statValue}>{rewards.totalPoints}</Text>
+                <Text style={styles.statHint}>всего очков за завершённые задачи</Text>
               </View>
-              <View style={styles.historyMetrics}>
-                <Text style={styles.historyMetricPositive}>{entry.completed}</Text>
-                <Text style={styles.historyMetricDivider}>/</Text>
-                <Text style={styles.historyMetricMuted}>{entry.skipped}</Text>
+              <View style={styles.statCard}>
+                <Text style={styles.statLabel}>Потрачено</Text>
+                <Text style={styles.statValue}>{rewards.spentPoints}</Text>
+                <Text style={styles.statHint}>ушки в магазин уже ушли</Text>
               </View>
             </View>
-          ))}
-        </View>
+
+            <View style={styles.statsRow}>
+              <View style={styles.statCard}>
+                <Text style={styles.statLabel}>Доступно</Text>
+                <Text style={styles.statValue}>{rewards.availablePoints}</Text>
+                <Text style={styles.statHint}>столько можно тратить прямо сейчас</Text>
+              </View>
+              <View style={styles.statCard}>
+                <Text style={styles.statLabel}>Лучший день</Text>
+                <Text style={styles.statValue}>{rewards.bestDayCount}</Text>
+                <Text style={styles.statHint}>максимум завершённых плиток за день</Text>
+              </View>
+            </View>
+
+            <View style={styles.streakCard}>
+              <Text style={styles.historyTitle}>Серии</Text>
+              <View style={styles.streakGrid}>
+                {ACTIVITY_DEFINITIONS.map((definition) => (
+                  <View key={definition.id} style={styles.streakItem}>
+                    <Text style={styles.streakName}>{definition.title}</Text>
+                    <Text style={styles.streakValue}>{rewards.streaks[definition.id]} дн.</Text>
+                  </View>
+                ))}
+              </View>
+            </View>
+
+            <View style={styles.sectionHeader}>
+              <Text style={styles.sectionTitle}>Статистика</Text>
+              <Text style={styles.sectionCaption}>
+                В статистику попадают только реально завершённые задачи.
+              </Text>
+            </View>
+
+            <View style={styles.statsRow}>
+              <View style={styles.statCard}>
+                <Text style={styles.statLabel}>Завершено</Text>
+                <Text style={styles.statValue}>{stats.completedCount}</Text>
+                <Text style={styles.statHint}>сколько раз задачи были доведены до конца</Text>
+              </View>
+              <View style={styles.statCard}>
+                <Text style={styles.statLabel}>Суммарно</Text>
+                <Text style={styles.statValue}>{stats.totalDurationLabel}</Text>
+                <Text style={styles.statHint}>время по завершённым задачам</Text>
+              </View>
+            </View>
+
+            <View style={styles.historyCard}>
+              <Text style={styles.historyTitle}>Последние дни</Text>
+              {recentHistory.map((entry) => (
+                <View key={entry.dateKey} style={styles.historyRow}>
+                  <View>
+                    <Text style={styles.historyDate}>{entry.label}</Text>
+                    <Text style={styles.historySubtext}>
+                      {entry.completed} из {entry.total} завершено
+                    </Text>
+                  </View>
+                  <Text style={styles.historyMetricPositive}>{entry.completed}</Text>
+                </View>
+              ))}
+            </View>
+          </>
+        ) : (
+          <>
+            <View style={styles.sectionHeader}>
+              <Text style={styles.sectionTitle}>Магазин</Text>
+              <Text style={styles.sectionCaption}>
+                Здесь очки ритма превращаются в реальные маленькие награды.
+              </Text>
+            </View>
+
+            <View style={styles.statsRow}>
+              <View style={styles.statCard}>
+                <Text style={styles.statLabel}>Баланс</Text>
+                <Text style={styles.statValue}>{rewards.availablePoints}</Text>
+                <Text style={styles.statHint}>доступно для трат прямо сейчас</Text>
+              </View>
+              <View style={styles.statCard}>
+                <Text style={styles.statLabel}>Покупок</Text>
+                <Text style={styles.statValue}>{appState.purchases.length}</Text>
+                <Text style={styles.statHint}>сколько наград уже забрал</Text>
+              </View>
+            </View>
+
+            <View style={styles.storeGrid}>
+              {STORE_ITEMS.map((item) => (
+                <StoreItemCard
+                  key={item.id}
+                  item={item}
+                  availablePoints={rewards.availablePoints}
+                  purchasedCount={purchaseSummary[item.id]}
+                  onRedeem={() => handleRedeem(item.id)}
+                />
+              ))}
+            </View>
+
+            <View style={styles.historyCard}>
+              <Text style={styles.historyTitle}>Последние покупки</Text>
+              {appState.purchases.length === 0 ? (
+                <Text style={styles.emptyText}>Пока пусто. Сначала заработай и потрать первые очки.</Text>
+              ) : (
+                appState.purchases.slice(0, 6).map((purchase) => (
+                  <View key={purchase.id} style={styles.historyRow}>
+                    <View>
+                      <Text style={styles.historyDate}>{purchase.title}</Text>
+                      <Text style={styles.historySubtext}>
+                        {new Date(purchase.purchasedAt).toLocaleDateString('ru-RU')}
+                      </Text>
+                    </View>
+                    <Text style={styles.historyMetricSpent}>-{purchase.price}</Text>
+                  </View>
+                ))
+              )}
+            </View>
+          </>
+        )}
       </ScrollView>
 
       {selectedDefinition && selectedSettings ? (
@@ -374,7 +735,7 @@ const styles = StyleSheet.create({
     width: 170,
     height: 170,
     borderRadius: 85,
-    backgroundColor: 'rgba(62,190,199,0.12)',
+    backgroundColor: 'rgba(242,110,110,0.12)',
   },
   heroEyebrow: {
     color: '#F8B259',
@@ -392,7 +753,7 @@ const styles = StyleSheet.create({
     color: '#B1C0D5',
     fontSize: 15,
     lineHeight: 23,
-    maxWidth: '92%',
+    maxWidth: '94%',
   },
   heroMetaRow: {
     flexDirection: 'row',
@@ -415,6 +776,32 @@ const styles = StyleSheet.create({
     color: '#F4F7FB',
     fontSize: 15,
     fontWeight: '700',
+  },
+  tabRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  tabButton: {
+    flex: 1,
+    borderRadius: 18,
+    paddingVertical: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#132036',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.05)',
+  },
+  tabButtonActive: {
+    backgroundColor: '#F8B259',
+    borderColor: '#F8B259',
+  },
+  tabButtonText: {
+    color: '#C8D3E4',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  tabButtonTextActive: {
+    color: '#1B1822',
   },
   noticeCard: {
     backgroundColor: '#1B2335',
@@ -460,6 +847,21 @@ const styles = StyleSheet.create({
   },
   tilesGrid: {
     gap: 14,
+    position: 'relative',
+  },
+  tilePlaceholder: {
+    borderRadius: 28,
+    backgroundColor: 'rgba(255,255,255,0.05)',
+  },
+  dragOverlay: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    zIndex: 30,
+    elevation: 30,
+  },
+  storeGrid: {
+    gap: 14,
   },
   statsRow: {
     flexDirection: 'row',
@@ -467,14 +869,6 @@ const styles = StyleSheet.create({
   },
   statCard: {
     flex: 1,
-    backgroundColor: '#0D1A2D',
-    borderRadius: 24,
-    padding: 18,
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.07)',
-    gap: 8,
-  },
-  statCardLarge: {
     backgroundColor: '#0D1A2D',
     borderRadius: 24,
     padding: 18,
@@ -506,6 +900,36 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(255,255,255,0.07)',
     gap: 14,
   },
+  streakCard: {
+    backgroundColor: '#0D1A2D',
+    borderRadius: 24,
+    padding: 18,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.07)',
+    gap: 14,
+  },
+  streakGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  streakItem: {
+    minWidth: '47%',
+    backgroundColor: 'rgba(255,255,255,0.05)',
+    borderRadius: 18,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    gap: 4,
+  },
+  streakName: {
+    color: '#8DA3BE',
+    fontSize: 13,
+  },
+  streakValue: {
+    color: '#F8B259',
+    fontSize: 18,
+    fontWeight: '800',
+  },
   historyTitle: {
     color: '#F4F7FB',
     fontSize: 18,
@@ -529,24 +953,19 @@ const styles = StyleSheet.create({
     fontSize: 13,
     marginTop: 3,
   },
-  historyMetrics: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    gap: 5,
-  },
   historyMetricPositive: {
     color: '#67D6B1',
     fontSize: 22,
     fontWeight: '800',
   },
-  historyMetricDivider: {
-    color: '#536983',
-    fontSize: 18,
-    fontWeight: '600',
+  historyMetricSpent: {
+    color: '#F8B259',
+    fontSize: 20,
+    fontWeight: '800',
   },
-  historyMetricMuted: {
-    color: '#F19292',
-    fontSize: 18,
-    fontWeight: '700',
+  emptyText: {
+    color: '#8DA3BE',
+    fontSize: 14,
+    lineHeight: 21,
   },
 });

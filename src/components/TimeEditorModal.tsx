@@ -1,11 +1,5 @@
 import { useEffect, useState } from 'react';
-import {
-  Modal,
-  Pressable,
-  StyleSheet,
-  Text,
-  View,
-} from 'react-native';
+import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { formatTime, isScheduleValid, shiftMinutes } from '../utils/time';
 
@@ -73,17 +67,17 @@ export function TimeEditorModal({
     <Modal animationType="slide" transparent visible={visible} onRequestClose={onClose}>
       <View style={styles.backdrop}>
         <View style={styles.sheet}>
-          <Text style={styles.sheetEyebrow}>Редактор окна</Text>
+          <Text style={styles.sheetEyebrow}>Редактор времени</Text>
           <Text style={styles.sheetTitle}>{title}</Text>
           <Text style={styles.sheetSubtitle}>
-            Меняй интервалы шагом 15 минут. Конец должен быть позже старта.
+            Задай свой интервал. Финиш должен быть позже старта в пределах того же дня.
           </Text>
 
           <TimeStepper label="Старт" value={draftStart} onChange={setDraftStart} />
           <TimeStepper label="Финиш" value={draftEnd} onChange={setDraftEnd} />
 
           {!isValid ? (
-            <Text style={styles.errorText}>Финиш должен идти позже старта в пределах того же дня.</Text>
+            <Text style={styles.errorText}>Финиш должен идти позже старта.</Text>
           ) : null}
 
           <View style={styles.footerRow}>

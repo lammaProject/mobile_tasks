@@ -8,6 +8,7 @@ node_modules/
 dist/
 web-build/
 expo-env.d.ts
+builds/
 
 # Native
 .kotlin/
@@ -30,6 +31,7 @@ yarn-error.*
 .DS_Store
 *.pem
 .idea/
+.graymatter/
 
 # local env files
 .env*.local

@@ -1,4 +1,4 @@
-export type ActivityId = 'work' | 'study' | 'rest' | 'walk';
+﻿export type ActivityId = 'work' | 'study' | 'rest' | 'walk';
 
 export interface ActivityPalette {
   gradient: readonly [string, string];
@@ -14,6 +14,7 @@ export interface ActivityDefinition {
   description: string;
   defaultStartMinutes: number;
   defaultEndMinutes: number;
+  rewardPoints: number;
   palette: ActivityPalette;
 }
 
@@ -36,8 +37,10 @@ export interface SessionRecord {
 export type DaySessions = Record<ActivityId, SessionRecord>;
 
 export interface AppState {
+  activityOrder: ActivityId[];
   settings: Record<ActivityId, ActivitySettings>;
   sessionsByDate: Record<string, DaySessions>;
+  purchases: PurchaseRecord[];
 }
 
 export type ActivityPhase =
@@ -45,7 +48,7 @@ export type ActivityPhase =
   | 'readyToStart'
   | 'inProgress'
   | 'readyToFinish'
-  | 'overdueStart'
+  | 'missed'
   | 'completed'
   | 'skipped';
 
@@ -58,22 +61,47 @@ export interface DailyProgress {
 
 export interface StatsOverview {
   completedCount: number;
-  skippedCount: number;
   totalMinutes: number;
   totalDurationLabel: string;
+}
+
+export interface RewardOverview {
+  totalPoints: number;
+  spentPoints: number;
+  availablePoints: number;
+  bestDayCount: number;
+  streaks: Record<ActivityId, number>;
 }
 
 export interface HistoryEntry {
   dateKey: string;
   label: string;
   completed: number;
-  skipped: number;
   total: number;
 }
 
-export type NotificationActionKind = 'start' | 'finish';
+export type NotificationActionKind = 'start' | 'finish' | 'missed';
 
 export interface NotificationPayload {
   activityId: ActivityId;
   kind: NotificationActionKind;
+}
+
+export type StoreItemId = 'snack' | 'wb' | 'gift';
+
+export interface StoreItem {
+  id: StoreItemId;
+  title: string;
+  subtitle: string;
+  description: string;
+  price: number;
+  accent: string;
+}
+
+export interface PurchaseRecord {
+  id: string;
+  storeItemId: StoreItemId;
+  title: string;
+  price: number;
+  purchasedAt: string;
 }

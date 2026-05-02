@@ -1,4 +1,5 @@
-import { LinearGradient } from 'expo-linear-gradient';
+﻿import { LinearGradient } from 'expo-linear-gradient';
+import type { GestureResponderHandlers } from 'react-native';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import type {
@@ -15,11 +16,14 @@ interface ActivityCardProps {
   session: SessionRecord;
   phase: ActivityPhase;
   now: Date;
-  onEdit: () => void;
+  onEditTime: () => void;
   onPrimaryAction: () => void;
+  dragHandleProps?: GestureResponderHandlers;
+  isDragging?: boolean;
 }
 
 function getPhaseCopy(
+  definition: ActivityDefinition,
   phase: ActivityPhase,
   settings: ActivitySettings,
   session: SessionRecord,
@@ -60,34 +64,34 @@ function getPhaseCopy(
       };
     case 'readyToFinish':
       return {
-        eyebrow: 'Пора закрыть слот',
-        headline: 'Время вышло, зафиксируй завершение',
+        eyebrow: 'Пора завершать',
+        headline: 'Время вышло, подтверди завершение',
         ctaLabel: 'Завершил',
         isActionEnabled: true,
         isClosed: false,
       };
-    case 'overdueStart':
+    case 'missed':
       return {
-        eyebrow: 'Окно ушло',
-        headline: 'Сессию можно отправить в пропуск',
-        ctaLabel: 'Пропустить',
-        isActionEnabled: true,
-        isClosed: false,
+        eyebrow: 'Просрочено',
+        headline: 'Пользователь не начал задачу вовремя',
+        ctaLabel: null,
+        isActionEnabled: false,
+        isClosed: true,
       };
     case 'completed':
       return {
         eyebrow: 'Готово',
         headline: session.finishedAt
-          ? `Закрыто в ${session.finishedAt.slice(11, 16)}`
-          : 'Слот ушёл в статистику',
+          ? `Ритм +${definition.rewardPoints}. Закрыто в ${session.finishedAt.slice(11, 16)}`
+          : `Ритм +${definition.rewardPoints}. Слот ушёл в статистику`,
         ctaLabel: null,
         isActionEnabled: false,
         isClosed: true,
       };
     case 'skipped':
       return {
-        eyebrow: 'Пропуск',
-        headline: 'Плитка убрана из активного дня',
+        eyebrow: 'Закрыто',
+        headline: 'Старая запись из предыдущей версии',
         ctaLabel: null,
         isActionEnabled: false,
         isClosed: true,
@@ -101,11 +105,18 @@ export function ActivityCard({
   session,
   phase,
   now,
-  onEdit,
+  onEditTime,
   onPrimaryAction,
+  dragHandleProps,
+  isDragging = false,
 }: ActivityCardProps) {
-  const copy = getPhaseCopy(phase, settings, session, now);
-  const glowStyle = copy.isClosed
+  const copy = getPhaseCopy(definition, phase, settings, session, now);
+  const isMissed = phase === 'missed';
+  const isArchived = phase === 'completed' || phase === 'skipped' || isMissed;
+  const gradientColors = isMissed
+    ? (['#8F2E39', '#2E1218'] as const)
+    : definition.palette.gradient;
+  const glowStyle = isArchived
     ? styles.closedShadow
     : {
         shadowColor: definition.palette.glow,
@@ -113,22 +124,40 @@ export function ActivityCard({
 
   return (
     <LinearGradient
-      colors={definition.palette.gradient}
+      colors={gradientColors}
       start={{ x: 0, y: 0 }}
       end={{ x: 1, y: 1 }}
-      style={[styles.card, glowStyle]}
+      style={[styles.card, glowStyle, isDragging && styles.cardDragging]}
     >
       <View style={styles.orbPrimary} />
       <View style={styles.orbSecondary} />
 
       <View style={styles.headerRow}>
-        <View style={[styles.tag, { backgroundColor: definition.palette.tagBackground }]}>
-          <Text style={[styles.tagText, { color: definition.palette.accent }]}>{copy.eyebrow}</Text>
+        <View
+          style={[
+            styles.tag,
+            {
+              backgroundColor: isMissed ? 'rgba(255,255,255,0.14)' : definition.palette.tagBackground,
+            },
+          ]}
+        >
+          <Text
+            style={[
+              styles.tagText,
+              {
+                color: isMissed ? '#FFD0D0' : definition.palette.accent,
+              },
+            ]}
+          >
+            {copy.eyebrow}
+          </Text>
         </View>
 
-        <Pressable onPress={onEdit} style={styles.editButton}>
-          <Text style={styles.editButtonText}>Время</Text>
-        </Pressable>
+        <View style={styles.dragHandle} {...dragHandleProps}>
+          <View style={styles.dragBar} />
+          <View style={styles.dragBar} />
+          <View style={styles.dragBar} />
+        </View>
       </View>
 
       <Text style={styles.title}>{definition.title}</Text>
@@ -136,12 +165,12 @@ export function ActivityCard({
       <Text style={styles.description}>{definition.description}</Text>
 
       <View style={styles.timeRow}>
-        <View style={styles.timeBlock}>
-          <Text style={styles.timeLabel}>Окно</Text>
+        <Pressable onPress={onEditTime} style={({ pressed }) => [styles.timeBlock, pressed && styles.timeBlockPressed]}>
+          <Text style={styles.timeLabel}>Интервал</Text>
           <Text style={styles.timeValue}>
             {formatTime(settings.startMinutes)} - {formatTime(settings.endMinutes)}
           </Text>
-        </View>
+        </Pressable>
         <View style={styles.timeBlock}>
           <Text style={styles.timeLabel}>Статус</Text>
           <Text style={styles.timeValue}>{copy.headline}</Text>
@@ -150,16 +179,20 @@ export function ActivityCard({
 
       {copy.ctaLabel ? (
         <Pressable
-          disabled={!copy.isActionEnabled}
+          disabled={!copy.isActionEnabled || isDragging}
           onPress={onPrimaryAction}
-          style={[styles.actionButton, !copy.isActionEnabled && styles.actionButtonDisabled]}
+          style={[styles.actionButton, (!copy.isActionEnabled || isDragging) && styles.actionButtonDisabled]}
         >
           <Text style={styles.actionButtonText}>{copy.ctaLabel}</Text>
         </Pressable>
       ) : (
-        <View style={styles.placeholderButton}>
+        <View style={[styles.placeholderButton, isMissed && styles.placeholderButtonMissed]}>
           <Text style={styles.placeholderText}>
-            {copy.isClosed ? 'Плитка закрыта до следующего дня' : 'Ждём нужный момент'}
+            {isMissed
+              ? 'Задача не началась в срок и не попала в статистику'
+              : copy.isClosed
+                ? 'Плитка закрыта до следующего дня'
+                : 'Ждём нужный момент'}
           </Text>
         </View>
       )}
@@ -182,10 +215,13 @@ const styles = StyleSheet.create({
     },
     elevation: 10,
   },
+  cardDragging: {
+    opacity: 0.96,
+  },
   closedShadow: {
     shadowColor: '#0F1826',
-    shadowOpacity: 0.12,
-    elevation: 3,
+    shadowOpacity: 0.16,
+    elevation: 4,
   },
   orbPrimary: {
     position: 'absolute',
@@ -219,16 +255,21 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
-  editButton: {
-    backgroundColor: 'rgba(7,17,31,0.28)',
+  dragHandle: {
+    width: 42,
+    height: 42,
     borderRadius: 14,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
+    backgroundColor: 'rgba(7,17,31,0.28)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
   },
-  editButtonText: {
-    color: '#F5F7FB',
-    fontSize: 12,
-    fontWeight: '700',
+  dragBar: {
+    width: 16,
+    height: 2,
+    borderRadius: 999,
+    backgroundColor: '#F5F7FB',
+    opacity: 0.92,
   },
   title: {
     color: '#FFFFFF',
@@ -253,6 +294,9 @@ const styles = StyleSheet.create({
     borderRadius: 18,
     padding: 12,
     gap: 4,
+  },
+  timeBlockPressed: {
+    backgroundColor: 'rgba(7,17,31,0.34)',
   },
   timeLabel: {
     color: 'rgba(255,255,255,0.65)',
@@ -289,9 +333,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: 'rgba(255,255,255,0.1)',
   },
+  placeholderButtonMissed: {
+    backgroundColor: 'rgba(255,255,255,0.12)',
+  },
   placeholderText: {
     color: 'rgba(255,255,255,0.84)',
     fontSize: 14,
     fontWeight: '600',
+    textAlign: 'center',
   },
 });

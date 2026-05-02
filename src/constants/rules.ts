@@ -1,0 +1,1 @@
+export const MISSED_AFTER_START_MINUTES = 30;
