@@ -164,6 +164,12 @@ export function ActivityCard({
       <Text style={styles.subtitle}>{definition.subtitle}</Text>
       <Text style={styles.description}>{definition.description}</Text>
 
+      {settings.lockMode === 'focus' ? (
+        <View style={styles.focusPill}>
+          <Text style={styles.focusPillText}>Фокус-блокировка включена</Text>
+        </View>
+      ) : null}
+
       <View style={styles.timeRow}>
         <Pressable onPress={onEditTime} style={({ pressed }) => [styles.timeBlock, pressed && styles.timeBlockPressed]}>
           <Text style={styles.timeLabel}>Интервал</Text>
@@ -285,6 +291,19 @@ const styles = StyleSheet.create({
     color: 'rgba(255,255,255,0.72)',
     fontSize: 14,
     lineHeight: 20,
+  },
+  focusPill: {
+    alignSelf: 'flex-start',
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    backgroundColor: 'rgba(7,17,31,0.26)',
+  },
+  focusPillText: {
+    color: '#FFF2CF',
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 0.3,
   },
   timeRow: {
     gap: 10,

@@ -3,6 +3,8 @@ import * as Notifications from 'expo-notifications';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState as NativeAppState,
+  AppStateStatus,
   LayoutChangeEvent,
   PanResponder,
   Pressable,
@@ -14,6 +16,7 @@ import {
 } from 'react-native';
 
 import { ActivityCard } from './src/components/ActivityCard';
+import { FocusLockScreen } from './src/components/FocusLockScreen';
 import { StoreItemCard } from './src/components/StoreItemCard';
 import { TimeEditorModal } from './src/components/TimeEditorModal';
 import { ACTIVITY_DEFINITIONS } from './src/constants/activities';
@@ -35,6 +38,7 @@ import {
   createInitialAppState,
   ensureCurrentDay,
   finishSession,
+  markFocusLockViolation,
   normalizeActivityOrder,
   redeemStoreItem,
   startSession,
@@ -82,6 +86,8 @@ export default function App() {
   const [isBooting, setIsBooting] = useState(true);
   const [tileLayouts, setTileLayouts] = useState<Partial<Record<ActivityId, TileLayout>>>({});
   const [dragState, setDragState] = useState<DragState | null>(null);
+  const appStateRef = useRef<AppState | null>(null);
+  const appStatusRef = useRef<AppStateStatus>(NativeAppState.currentState);
   const dragStateRef = useRef<DragState | null>(null);
   const todayKey = getDateKey(now);
 
@@ -126,12 +132,45 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    appStateRef.current = appState;
+  }, [appState]);
+
+  useEffect(() => {
     if (!appState) {
       return;
     }
 
     void saveAppState(appState);
   }, [appState]);
+
+  useEffect(() => {
+    const subscription = NativeAppState.addEventListener('change', (nextStatus) => {
+      const previousStatus = appStatusRef.current;
+      appStatusRef.current = nextStatus;
+
+      if (previousStatus !== 'active' || nextStatus === 'active') {
+        return;
+      }
+
+      if (!appStateRef.current?.activeFocusLock) {
+        return;
+      }
+
+      const eventTime = new Date();
+      setNow(eventTime);
+      setAppState((currentState) => {
+        if (!currentState) {
+          return currentState;
+        }
+
+        return markFocusLockViolation(currentState, eventTime);
+      });
+    });
+
+    return () => {
+      subscription.remove();
+    };
+  }, []);
 
   useEffect(() => {
     const intervalId = setInterval(() => {
@@ -221,10 +260,29 @@ export default function App() {
   const draggedSettings = dragState && appState ? appState.settings[dragState.activityId] : null;
   const draggedSession = dragState && todaySessions ? todaySessions[dragState.activityId] : null;
   const draggedPhase = dragState && progress ? progress.phases[dragState.activityId] : null;
+  const activeFocusLock = appState?.activeFocusLock ?? null;
+  const activeFocusDefinition = activeFocusLock
+    ? ACTIVITY_DEFINITIONS.find((definition) => definition.id === activeFocusLock.activityId) ?? null
+    : null;
+  const activeFocusSettings = activeFocusLock
+    ? appState?.settings[activeFocusLock.activityId] ?? null
+    : null;
+  const activeFocusPhase = activeFocusLock && progress
+    ? progress.phases[activeFocusLock.activityId]
+    : null;
 
   useEffect(() => {
     dragStateRef.current = dragState;
   }, [dragState]);
+
+  useEffect(() => {
+    if (!activeFocusLock) {
+      return;
+    }
+
+    setActiveTab('day');
+    setSelectedActivityId(null);
+  }, [activeFocusLock]);
 
   function handleTileLayout(activityId: ActivityId, event: LayoutChangeEvent) {
     const { y, height } = event.nativeEvent.layout;
@@ -356,13 +414,18 @@ export default function App() {
     });
   }
 
-  function handleSaveSchedule(activityId: ActivityId, startMinutes: number, endMinutes: number) {
+  function handleSaveSchedule(
+    activityId: ActivityId,
+    startMinutes: number,
+    endMinutes: number,
+    lockMode: 'none' | 'focus',
+  ) {
     setAppState((currentState) => {
       if (!currentState) {
         return currentState;
       }
 
-      return updateActivitySchedule(currentState, activityId, startMinutes, endMinutes);
+      return updateActivitySchedule(currentState, activityId, startMinutes, endMinutes, lockMode);
     });
     setSelectedActivityId(null);
   }
@@ -408,7 +471,7 @@ export default function App() {
       <StatusBar style="light" />
       <ScrollView
         contentContainerStyle={styles.content}
-        scrollEnabled={!dragState}
+        scrollEnabled={!dragState && !activeFocusLock}
         showsVerticalScrollIndicator={false}
       >
         <View style={styles.heroCard}>
@@ -666,13 +729,25 @@ export default function App() {
       {selectedDefinition && selectedSettings ? (
         <TimeEditorModal
           endMinutes={selectedSettings.endMinutes}
+          lockMode={selectedSettings.lockMode}
           onClose={() => setSelectedActivityId(null)}
-          onSave={(startMinutes, endMinutes) =>
-            handleSaveSchedule(selectedDefinition.id, startMinutes, endMinutes)
+          onSave={(startMinutes, endMinutes, lockMode) =>
+            handleSaveSchedule(selectedDefinition.id, startMinutes, endMinutes, lockMode)
           }
           startMinutes={selectedSettings.startMinutes}
           title={selectedDefinition.title}
           visible
+        />
+      ) : null}
+
+      {activeFocusLock && activeFocusDefinition && activeFocusSettings && activeFocusPhase ? (
+        <FocusLockScreen
+          definition={activeFocusDefinition}
+          focusLock={activeFocusLock}
+          now={now}
+          onFinish={() => handlePrimaryAction(activeFocusLock.activityId)}
+          phase={activeFocusPhase}
+          settings={activeFocusSettings}
         />
       ) : null}
     </SafeAreaView>

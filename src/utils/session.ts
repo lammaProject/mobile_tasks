@@ -6,7 +6,9 @@
   AppState,
   DailyProgress,
   DaySessions,
+  FocusLockState,
   HistoryEntry,
+  LockMode,
   PurchaseRecord,
   RewardOverview,
   SessionRecord,
@@ -16,12 +18,16 @@
 } from '../types';
 import { MISSED_AFTER_START_MINUTES } from '../constants/rules';
 import {
+  dateAtMinutes,
   formatDuration,
   formatShortDateFromKey,
   getDateKey,
   getMinutesSinceMidnight,
   isScheduleValid,
 } from './time';
+
+const TEST_FOCUS_ACTIVITY_ID: ActivityId = 'focusTest';
+const TEST_FOCUS_DURATION_MINUTES = 2;
 
 function createSessionRecord(activityId: ActivityId, now: Date): SessionRecord {
   const isoNow = now.toISOString();
@@ -36,17 +42,55 @@ function createSessionRecord(activityId: ActivityId, now: Date): SessionRecord {
   };
 }
 
-function cloneDaySessions(daySessions: DaySessions): DaySessions {
-  return {
-    work: { ...daySessions.work },
-    study: { ...daySessions.study },
-    rest: { ...daySessions.rest },
-    walk: { ...daySessions.walk },
-  };
+function cloneDaySessions(daySessions: Partial<DaySessions>): DaySessions {
+  const nextSessions = {} as DaySessions;
+
+  for (const [activityId, session] of Object.entries(daySessions) as [ActivityId, SessionRecord][]) {
+    nextSessions[activityId] = { ...session };
+  }
+
+  return nextSessions;
 }
 
 function arraysEqual(left: readonly ActivityId[], right: readonly ActivityId[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function buildFocusLockState(
+  activityId: ActivityId,
+  settings: ActivitySettings,
+  now: Date,
+): FocusLockState {
+  return {
+    activityId,
+    sessionDateKey: getDateKey(now),
+    startedAt: now.toISOString(),
+    expectedEndAt: dateAtMinutes(now, settings.endMinutes).toISOString(),
+    violatedAt: null,
+  };
+}
+
+function buildDefaultActivitySettings(
+  definition: ActivityDefinition,
+  now: Date,
+): ActivitySettings {
+  if (definition.id !== TEST_FOCUS_ACTIVITY_ID) {
+    return {
+      startMinutes: definition.defaultStartMinutes,
+      endMinutes: definition.defaultEndMinutes,
+      lockMode: 'none',
+    };
+  }
+
+  const currentMinutes = getMinutesSinceMidnight(now);
+  const startMinutes = Math.min(currentMinutes, (24 * 60) - TEST_FOCUS_DURATION_MINUTES - 1);
+  const endMinutes = startMinutes + TEST_FOCUS_DURATION_MINUTES;
+
+  return {
+    startMinutes,
+    endMinutes,
+    lockMode: 'focus',
+  };
 }
 
 export function getDefaultActivityOrder(
@@ -93,10 +137,7 @@ export function createInitialAppState(
   const todaySessions = {} as DaySessions;
 
   for (const definition of definitions) {
-    settings[definition.id] = {
-      startMinutes: definition.defaultStartMinutes,
-      endMinutes: definition.defaultEndMinutes,
-    };
+    settings[definition.id] = buildDefaultActivitySettings(definition, now);
     todaySessions[definition.id] = createSessionRecord(definition.id, now);
   }
 
@@ -107,6 +148,7 @@ export function createInitialAppState(
       [getDateKey(now)]: todaySessions,
     },
     purchases: [],
+    activeFocusLock: null,
   };
 }
 
@@ -124,9 +166,12 @@ export function ensureCurrentDay(
 
   for (const definition of definitions) {
     if (!nextSettings[definition.id]) {
+      nextSettings[definition.id] = buildDefaultActivitySettings(definition, now);
+      didChange = true;
+    } else if (!nextSettings[definition.id].lockMode) {
       nextSettings[definition.id] = {
-        startMinutes: definition.defaultStartMinutes,
-        endMinutes: definition.defaultEndMinutes,
+        ...nextSettings[definition.id],
+        lockMode: 'none',
       };
       didChange = true;
     }
@@ -145,6 +190,16 @@ export function ensureCurrentDay(
     didChange = true;
   }
 
+  let activeFocusLock = state.activeFocusLock ?? null;
+  if (activeFocusLock) {
+    const lockedSession =
+      state.sessionsByDate[activeFocusLock.sessionDateKey]?.[activeFocusLock.activityId];
+    if (activeFocusLock.sessionDateKey !== dateKey || lockedSession?.status !== 'inProgress') {
+      activeFocusLock = null;
+      didChange = true;
+    }
+  }
+
   if (!didChange) {
     return state;
   }
@@ -153,6 +208,7 @@ export function ensureCurrentDay(
     activityOrder: normalizedOrder,
     settings: nextSettings,
     purchases: state.purchases ?? [],
+    activeFocusLock,
     sessionsByDate: {
       ...state.sessionsByDate,
       [dateKey]: nextDaySessions,
@@ -223,7 +279,7 @@ function updateTodaySession(
 }
 
 export function startSession(state: AppState, activityId: ActivityId, now: Date): AppState {
-  return updateTodaySession(state, activityId, now, (session) => {
+  const nextState = updateTodaySession(state, activityId, now, (session) => {
     if (session.status !== 'pending') {
       return session;
     }
@@ -236,10 +292,24 @@ export function startSession(state: AppState, activityId: ActivityId, now: Date)
       updatedAt: isoNow,
     };
   });
+
+  if (nextState === state) {
+    return state;
+  }
+
+  const settings = nextState.settings[activityId];
+  if (settings.lockMode !== 'focus') {
+    return nextState;
+  }
+
+  return {
+    ...nextState,
+    activeFocusLock: buildFocusLockState(activityId, settings, now),
+  };
 }
 
 export function finishSession(state: AppState, activityId: ActivityId, now: Date): AppState {
-  return updateTodaySession(state, activityId, now, (session) => {
+  const nextState = updateTodaySession(state, activityId, now, (session) => {
     if (session.status !== 'inProgress') {
       return session;
     }
@@ -252,6 +322,19 @@ export function finishSession(state: AppState, activityId: ActivityId, now: Date
       updatedAt: isoNow,
     };
   });
+
+  if (nextState === state) {
+    return state;
+  }
+
+  if (nextState.activeFocusLock?.activityId !== activityId) {
+    return nextState;
+  }
+
+  return {
+    ...nextState,
+    activeFocusLock: null,
+  };
 }
 
 export function applyPrimaryAction(
@@ -282,6 +365,7 @@ export function updateActivitySchedule(
   activityId: ActivityId,
   startMinutes: number,
   endMinutes: number,
+  lockMode: LockMode,
 ): AppState {
   if (!isScheduleValid(startMinutes, endMinutes)) {
     return state;
@@ -294,7 +378,22 @@ export function updateActivitySchedule(
       [activityId]: {
         startMinutes,
         endMinutes,
+        lockMode,
       },
+    },
+  };
+}
+
+export function markFocusLockViolation(state: AppState, now: Date): AppState {
+  if (!state.activeFocusLock || state.activeFocusLock.violatedAt) {
+    return state;
+  }
+
+  return {
+    ...state,
+    activeFocusLock: {
+      ...state.activeFocusLock,
+      violatedAt: now.toISOString(),
     },
   };
 }

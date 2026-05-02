@@ -1,4 +1,4 @@
-﻿export type ActivityId = 'work' | 'study' | 'rest' | 'walk';
+export type ActivityId = 'work' | 'study' | 'rest' | 'walk' | 'focusTest';
 
 export interface ActivityPalette {
   gradient: readonly [string, string];
@@ -21,7 +21,10 @@ export interface ActivityDefinition {
 export interface ActivitySettings {
   startMinutes: number;
   endMinutes: number;
+  lockMode: LockMode;
 }
+
+export type LockMode = 'none' | 'focus';
 
 export type SessionStatus = 'pending' | 'inProgress' | 'completed' | 'skipped';
 
@@ -41,6 +44,15 @@ export interface AppState {
   settings: Record<ActivityId, ActivitySettings>;
   sessionsByDate: Record<string, DaySessions>;
   purchases: PurchaseRecord[];
+  activeFocusLock: FocusLockState | null;
+}
+
+export interface FocusLockState {
+  activityId: ActivityId;
+  sessionDateKey: string;
+  startedAt: string;
+  expectedEndAt: string;
+  violatedAt: string | null;
 }
 
 export type ActivityPhase =

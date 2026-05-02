@@ -61,4 +61,19 @@ export const ACTIVITY_DEFINITIONS: readonly ActivityDefinition[] = [
       tagBackground: 'rgba(255,159,212,0.14)',
     },
   },
+  {
+    id: 'focusTest',
+    title: 'Тест фокуса',
+    subtitle: '2 минуты под lockMode',
+    description: 'Проверочный слот: стартует с focus-блокировкой и коротким двухминутным окном.',
+    defaultStartMinutes: 0,
+    defaultEndMinutes: 2,
+    rewardPoints: 1,
+    palette: {
+      gradient: ['#5B2C83', '#1C1129'],
+      accent: '#D6A7FF',
+      glow: 'rgba(214, 167, 255, 0.4)',
+      tagBackground: 'rgba(214,167,255,0.14)',
+    },
+  },
 ] as const;

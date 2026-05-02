@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 
+import type { LockMode } from '../types';
 import { formatTime, isScheduleValid, shiftMinutes } from '../utils/time';
 
 interface TimeEditorModalProps {
@@ -8,8 +9,9 @@ interface TimeEditorModalProps {
   title: string;
   startMinutes: number;
   endMinutes: number;
+  lockMode: LockMode;
   onClose: () => void;
-  onSave: (startMinutes: number, endMinutes: number) => void;
+  onSave: (startMinutes: number, endMinutes: number, lockMode: LockMode) => void;
 }
 
 interface StepperProps {
@@ -46,11 +48,13 @@ export function TimeEditorModal({
   title,
   startMinutes,
   endMinutes,
+  lockMode,
   onClose,
   onSave,
 }: TimeEditorModalProps) {
   const [draftStart, setDraftStart] = useState(startMinutes);
   const [draftEnd, setDraftEnd] = useState(endMinutes);
+  const [draftLockMode, setDraftLockMode] = useState<LockMode>(lockMode);
 
   useEffect(() => {
     if (!visible) {
@@ -59,7 +63,8 @@ export function TimeEditorModal({
 
     setDraftStart(startMinutes);
     setDraftEnd(endMinutes);
-  }, [endMinutes, startMinutes, visible]);
+    setDraftLockMode(lockMode);
+  }, [endMinutes, lockMode, startMinutes, visible]);
 
   const isValid = isScheduleValid(draftStart, draftEnd);
 
@@ -76,6 +81,49 @@ export function TimeEditorModal({
           <TimeStepper label="Старт" value={draftStart} onChange={setDraftStart} />
           <TimeStepper label="Финиш" value={draftEnd} onChange={setDraftEnd} />
 
+          <View style={styles.modeCard}>
+            <Text style={styles.modeTitle}>Фокус-блокировка</Text>
+            <Text style={styles.modeSubtitle}>
+              Когда режим включён, во время сессии приложение перекрывает остальной интерфейс и
+              фиксирует выход в фон.
+            </Text>
+
+            <View style={styles.modeRow}>
+              <Pressable
+                onPress={() => setDraftLockMode('none')}
+                style={[
+                  styles.modeButton,
+                  draftLockMode === 'none' && styles.modeButtonActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.modeButtonText,
+                    draftLockMode === 'none' && styles.modeButtonTextActive,
+                  ]}
+                >
+                  Выключена
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setDraftLockMode('focus')}
+                style={[
+                  styles.modeButton,
+                  draftLockMode === 'focus' && styles.modeButtonActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.modeButtonText,
+                    draftLockMode === 'focus' && styles.modeButtonTextActive,
+                  ]}
+                >
+                  Включена
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+
           {!isValid ? (
             <Text style={styles.errorText}>Финиш должен идти позже старта.</Text>
           ) : null}
@@ -86,7 +134,7 @@ export function TimeEditorModal({
             </Pressable>
             <Pressable
               disabled={!isValid}
-              onPress={() => onSave(draftStart, draftEnd)}
+              onPress={() => onSave(draftStart, draftEnd, draftLockMode)}
               style={[styles.primaryButton, !isValid && styles.primaryButtonDisabled]}
             >
               <Text style={styles.primaryButtonText}>Сохранить</Text>
@@ -136,6 +184,12 @@ const styles = StyleSheet.create({
     padding: 16,
     gap: 12,
   },
+  modeCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 22,
+    padding: 16,
+    gap: 12,
+  },
   stepperLabel: {
     color: '#665E6A',
     fontSize: 13,
@@ -162,6 +216,42 @@ const styles = StyleSheet.create({
     color: '#1B1822',
     fontSize: 13,
     fontWeight: '700',
+  },
+  modeTitle: {
+    color: '#1B1822',
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  modeSubtitle: {
+    color: '#5D5964',
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  modeRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  modeButton: {
+    flex: 1,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#D8CCBE',
+    paddingVertical: 13,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#F7F2EA',
+  },
+  modeButtonActive: {
+    backgroundColor: '#1B1822',
+    borderColor: '#1B1822',
+  },
+  modeButtonText: {
+    color: '#4A414B',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  modeButtonTextActive: {
+    color: '#FFF8EF',
   },
   errorText: {
     color: '#BE3A3A',
